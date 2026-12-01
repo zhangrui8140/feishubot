@@ -78,6 +78,7 @@ class FakeChannel:
 
 _ACK_LINE = "已收到，正在分析 prod 环境的代码和 ERP 数据，请稍候……"
 _ACK = "\n".join([_ACK_LINE, chat_commands.COMMAND_HINT])
+_TASK_SESSION = "feishu:chat-1:root:user-1:t:message-12345678"
 
 
 class FakeService:
@@ -100,6 +101,13 @@ class FakeService:
     def status(self, session_key: str) -> SessionStatus:
         self.status_keys.append(session_key)
         return SessionStatus(running=self.running, queued=self.queued)
+
+    def latest_running_key(self, scope_prefix: str) -> str | None:
+        # Readonly tasks live in per-question sessions; simulate the latest one.
+        return scope_prefix if self.running else None
+
+    def task_statuses(self, scope_prefix: str) -> list[tuple[str, SessionStatus]]:
+        return [(scope_prefix, SessionStatus(running=self.running, queued=self.queued))]
 
     async def supplement(self, request, text: str) -> bool:
         self.supplements.append(text)
@@ -187,7 +195,7 @@ async def test_text_message_sends_progress_and_result(runtime):
     await feishu_events.process_p2_im_message_receive_v1(make_event())
 
     assert len(service.requests) == 1
-    assert service.requests[0].session_key.value == "feishu:chat-1:root:user-1"
+    assert service.requests[0].session_key.value == _TASK_SESSION
     assert [message[1] for message in channel.messages] == [
         _ACK,
         "分析结果",
@@ -288,7 +296,7 @@ async def test_group_diagnosis_replies_with_card_to_source(card_runtime):
 @pytest.mark.asyncio
 async def test_controller_remains_active_until_final_card_patch(card_runtime):
     channel, _service, diagnoses = card_runtime
-    session_key = "feishu:chat-1:root:user-1"
+    session_key = _TASK_SESSION
     active_during_final_patch = []
     patch = channel.patch_interactive_message
 
@@ -493,31 +501,19 @@ async def test_cancel_command_interrupts_current_session(runtime, command):
 
 
 @pytest.mark.asyncio
-async def test_follow_up_while_running_supplements_current_analysis(runtime):
+async def test_supplement_without_runtime_starts_new_analysis(runtime):
+    # Without a diagnosis runtime there is no in-flight target to merge into;
+    # the message is answered as its own fresh session (production always has
+    # a runtime, which routes explicit supplements through the merge path).
     channel, service = runtime
     service.running = True
 
     await feishu_events.process_p2_im_message_receive_v1(make_event(text="补充 erp-mall-prod"))
 
-    assert service.supplements == ["【用户补充】补充 erp-mall-prod"]
-    assert service.requests == []
-    assert [message[1] for message in channel.messages] == ["已收到补充，将在当前分析中参考。"]
-
-
-@pytest.mark.asyncio
-async def test_supplement_missed_by_finished_run_starts_new_analysis(runtime):
-    channel, service = runtime
-    service.running = True
-    service.supplement_accepted = False
-
-    await feishu_events.process_p2_im_message_receive_v1(make_event(text="补充 erp-mall-prod"))
-
+    assert service.supplements == []
+    assert len(service.requests) == 1
     assert service.requests[0].prompt == "补充 erp-mall-prod"
-    assert [message[1] for message in channel.messages] == [
-        "已收到补充，将在当前分析中参考。",
-        "上一轮分析已结束，将结合补充内容继续分析，请稍候……",
-        "分析结果",
-    ]
+    assert [message[1] for message in channel.messages] == [_ACK, "分析结果"]
 
 
 @pytest.mark.asyncio
@@ -538,7 +534,7 @@ async def test_help_command_lists_commands(runtime):
         (
             True,
             2,
-            "当前有分析正在进行，另有 2 个问题排队。发送「补充：…」可并入当前分析，新问题将排队单独回答；「终止」停止。",
+            "当前有 1 个分析正在进行，另有 2 个排队。「终止」停止最近一个；新问题将开新会话独立回答。",
         ),
     ],
 )
@@ -697,6 +693,96 @@ async def test_interactive_card_message_without_text_is_skipped(runtime):
 
     assert service.requests == []
     assert channel.messages == []
+
+
+@pytest.mark.asyncio
+async def test_group_card_outside_source_whitelist_is_skipped(runtime, monkeypatch):
+    channel, service = runtime
+    monkeypatch.setattr(
+        feishu_events.settings, "feishu_card_source_open_ids", "ou_alert_bot_1"
+    )
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(
+            message_type="interactive",
+            chat_type="group",
+            user_open_id="ou_other_bot_2",
+            content=json.dumps(
+                {"elements": [{"tag": "markdown", "content": "报警内容"}]},
+                ensure_ascii=False,
+            ),
+        )
+    )
+
+    assert service.requests == []
+    assert channel.messages == []
+    assert channel.replies == []
+
+
+@pytest.mark.asyncio
+async def test_group_card_from_whitelisted_bot_triggers_diagnosis(runtime, monkeypatch):
+    channel, service = runtime
+    monkeypatch.setattr(
+        feishu_events.settings, "feishu_card_source_open_ids", "ou_alert_bot_1"
+    )
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(
+            message_type="interactive",
+            chat_type="group",
+            user_open_id="ou_alert_bot_1",
+            content=json.dumps(
+                {"elements": [{"tag": "markdown", "content": "报警内容"}]},
+                ensure_ascii=False,
+            ),
+        )
+    )
+
+    assert len(service.requests) == 1
+    assert service.requests[0].prompt == "报警内容"
+
+
+@pytest.mark.asyncio
+async def test_group_card_with_empty_whitelist_analyzes_all_senders(runtime):
+    channel, service = runtime
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(
+            message_type="interactive",
+            chat_type="group",
+            user_open_id="ou_any_bot",
+            content=json.dumps(
+                {"elements": [{"tag": "markdown", "content": "报警内容"}]},
+                ensure_ascii=False,
+            ),
+        )
+    )
+
+    assert len(service.requests) == 1
+    assert service.requests[0].prompt == "报警内容"
+
+
+@pytest.mark.asyncio
+async def test_p2p_card_ignores_source_whitelist(runtime, monkeypatch):
+    channel, service = runtime
+    monkeypatch.setattr(
+        feishu_events.settings, "feishu_card_source_open_ids", "ou_alert_bot_1"
+    )
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(
+            message_type="interactive",
+            chat_type="p2p",
+            user_open_id="user-1",
+            content=json.dumps(
+                {"elements": [{"tag": "markdown", "content": "报警内容"}]},
+                ensure_ascii=False,
+            ),
+        )
+    )
+
+    assert len(service.requests) == 1
+    assert service.requests[0].prompt == "报警内容"
 
 
 @pytest.mark.asyncio

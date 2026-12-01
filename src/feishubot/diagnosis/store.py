@@ -53,6 +53,7 @@ class DiagnosisStore:
                         self._session_path(context.session_key),
                         {
                             "diagnosis_id": context.diagnosis_id,
+                            "session_key": context.session_key,
                             "updated_at": context.updated_at.isoformat(),
                         },
                     )
@@ -112,6 +113,40 @@ class DiagnosisStore:
             if isinstance(index, dict) and isinstance(index.get("diagnosis_id"), str):
                 return self.get(index["diagnosis_id"])
             return None
+
+    def latest_by_scope(self, scope_prefix: str) -> DiagnosisContext | None:
+        """Most recent context whose session_key starts with scope_prefix.
+
+        Survives process restarts, unlike the runtime's in-memory map. Index
+        entries written before the session_key field existed are skipped.
+        """
+        if self._directory is None or not scope_prefix:
+            return None
+        with self._lock:
+            index_dir = self._required_directory() / "session_index"
+            if not index_dir.is_dir():
+                return None
+            best: tuple[str, str] | None = None  # (updated_at, diagnosis_id)
+            for path in index_dir.glob("*.json"):
+                payload = self._read_json(path)
+                if not isinstance(payload, dict):
+                    continue
+                entry_key = payload.get("session_key")
+                diagnosis_id = payload.get("diagnosis_id")
+                updated_at = payload.get("updated_at")
+                if not isinstance(entry_key, str):
+                    continue
+                # Scope prefix must end on a ":" boundary so user-1 does not
+                # match user-11 in the same chat.
+                if entry_key != scope_prefix and not entry_key.startswith(scope_prefix + ":"):
+                    continue
+                if not isinstance(diagnosis_id, str) or not isinstance(updated_at, str):
+                    continue
+                if best is None or updated_at > best[0]:
+                    best = (updated_at, diagnosis_id)
+            if best is None:
+                return None
+            return self.get(best[1])
 
     def record_feedback(
         self,

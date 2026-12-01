@@ -36,8 +36,11 @@ async def test_message_for_session_running_elsewhere_is_forwarded(runtime, hando
     service.running = True
     await feishu_events._process_forwarded(payload)
 
-    assert service.supplements == ["【用户补充】补充 scm-prod"]
-    assert service.supplement_keys == [_SESSION]
+    # Readonly answers in a fresh session per message; the supplement text is
+    # submitted as the new session's prompt.
+    assert service.supplements == []
+    assert len(service.requests) == 1
+    assert service.requests[0].prompt == "补充 scm-prod"
 
 
 @pytest.mark.asyncio
@@ -62,7 +65,9 @@ async def test_draining_process_forwards_new_sessions_to_active(runtime, handoff
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat_type", ["p2p", "group"])
-async def test_quote_reply_continues_current_session(runtime, chat_type):
+async def test_quote_reply_opens_fresh_session_without_runtime(runtime, chat_type):
+    # Without a runtime the quote reply cannot be tied to a prior answer, so it
+    # is answered as its own fresh session (same as any new question).
     channel, service = runtime
     service.running = True
     event = make_event(text="补充 scm-prod", chat_type=chat_type)
@@ -71,10 +76,10 @@ async def test_quote_reply_continues_current_session(runtime, chat_type):
 
     await feishu_events.process_p2_im_message_receive_v1(event)
 
-    assert service.supplements == ["【用户补充】补充 scm-prod"]
-    assert service.status_keys == [_SESSION]
-    assert service.supplement_keys == [_SESSION]
-    assert service.requests == []
+    assert service.supplements == []
+    assert len(service.requests) == 1
+    assert service.requests[0].session_key.value == _SESSION + ":t:message-12345678"
+    assert service.requests[0].prompt == "补充 scm-prod"
 
 
 @pytest.mark.asyncio
@@ -103,7 +108,7 @@ async def test_topic_thread_gets_its_own_session(runtime):
 
     await feishu_events.process_p2_im_message_receive_v1(event)
 
-    assert service.requests[0].session_key.value == "feishu:chat-1:omt-topic-1:user-1"
+    assert service.requests[0].session_key.value == "feishu:chat-1:omt-topic-1:user-1:t:message-12345678"
 
 
 @pytest.mark.asyncio
@@ -118,6 +123,6 @@ async def test_users_in_same_group_and_topic_keep_separate_sessions(runtime):
         await feishu_events.process_p2_im_message_receive_v1(event)
 
     assert [request.session_key.value for request in service.requests] == [
-        "feishu:chat-1:omt-topic-1:user-1",
-        "feishu:chat-1:omt-topic-1:user-2",
+        "feishu:chat-1:omt-topic-1:user-1:t:message-12345678",
+        "feishu:chat-1:omt-topic-1:user-2:t:message-12345678",
     ]

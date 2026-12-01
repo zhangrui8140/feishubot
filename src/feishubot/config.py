@@ -88,6 +88,9 @@ class Settings(BaseSettings):
     qoder_handoff_dir: str = str(Path.home() / ".feishubot" / "handoff")
     qoder_diagnosis_cards_enabled: bool = True
     qoder_diagnosis_store_dir: str = str(Path.home() / ".feishubot" / "diagnoses")
+    # Comma-separated open_ids of bots whose alert cards are analyzed in
+    # group chats; empty analyzes cards from every sender.
+    feishu_card_source_open_ids: str = ""
     # Comma-separated open_ids allowed to trigger dev-mode tasks; empty denies everyone.
     qoder_dev_allowed_open_ids: str = ""
     # Shared rui knowledge base; empty disables knowledge sharing and the

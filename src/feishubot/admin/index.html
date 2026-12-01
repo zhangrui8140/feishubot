@@ -993,7 +993,7 @@
 
     function startObsAuthPolling() {
       if (obsPollTimer) return;
-      const deadline = Date.now() + 10 * 60 * 1000;
+      const deadline = Date.now() + 30 * 60 * 1000;
       obsPollTimer = setInterval(async () => {
         const data = await refreshObsAuthStatus();
         if (data && (data.status === "connected" || data.status === "disabled")) {
@@ -1026,7 +1026,7 @@
         }
         if (!data.authUrl) throw new Error("CLI 未返回授权地址");
         window.open(data.authUrl, "_blank", "noopener");
-        setObsAuthStatus("已在浏览器打开登录页，完成登录后自动更新状态");
+        setObsAuthStatus("已在浏览器打开登录页：完成飞书登录后，还需在「请重新授权」页面点击「授权」，完成后此处自动更新（最长等待 30 分钟）");
         startObsAuthPolling();
       } catch (error) {
         setObsAuthStatus(error.message || "授权失败", "error");

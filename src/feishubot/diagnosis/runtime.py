@@ -25,6 +25,9 @@ class DiagnosisRuntime:
         self._store = store
         self._cards_enabled = cards_enabled
         self._active: dict[str, DiagnosisController] = {}
+        # Chat-scope value -> diagnosis_id of the most recent controller, so a
+        # fresh per-task session can still find the latest context to follow up on.
+        self._scope_latest: dict[str, str] = {}
 
     @property
     def store(self) -> DiagnosisStore:
@@ -43,6 +46,7 @@ class DiagnosisRuntime:
         available_projects: tuple[str, ...],
         fallback: Callable[[str], Awaitable[str | None]],
         reuse: DiagnosisContext | None = None,
+        scope: str | None = None,
     ) -> DiagnosisController:
         previous = reuse or self.context_from_reply(message, owner_open_id, check_owner=False)
         now = utc_now()
@@ -72,6 +76,8 @@ class DiagnosisRuntime:
             cards_enabled=self._cards_enabled,
         )
         self._active[session_key] = controller
+        if scope:
+            self._scope_latest[scope] = context.diagnosis_id
         return controller
 
     def release(self, session_key: str, controller: DiagnosisController) -> None:
@@ -99,6 +105,18 @@ class DiagnosisRuntime:
 
     def latest_context(self, session_key: str) -> DiagnosisContext | None:
         return self._store.get_latest_by_session_key(session_key)
+
+    def latest_scope_context(self, scope: str) -> DiagnosisContext | None:
+        """Most recent context within a chat scope, across per-task sessions.
+
+        The in-memory map covers this process; the store scan is the restart
+        fallback for scopes whose latest diagnosis predates the current run.
+        """
+        diagnosis_id = self._scope_latest.get(scope)
+        context = self._store.get(diagnosis_id) if diagnosis_id else None
+        if context is not None:
+            return context
+        return self._store.latest_by_scope(scope)
 
     def _context_from_reply(
         self, message: Any, owner_open_id: str

@@ -33,7 +33,6 @@ from feishubot.qoder_agent import (
 
 logger = logging.getLogger(__name__)
 
-_SUPPLEMENT_PREFIX = "【用户补充】"
 _IMAGE_ONLY_PROMPT = (
     "用户发送了截图，请识别其中的报错、接口名、单号或页面信息，"
     "并结合本地代码、ERP 数据或日志分析问题。"
@@ -97,9 +96,13 @@ async def handle_qoder_diagnosis(
                 await respond(message, reply)
                 return
         else:
-            active = runtime.active(session_key.value) if runtime else None
-            if active is not None and command in CANCEL_COMMANDS:
-                await active.supplement("正在终止当前分析")
+            active = None
+            if runtime is not None and command in CANCEL_COMMANDS:
+                # Readonly runs in per-question sessions; notify the latest one.
+                target = service.latest_running_key(session_key.value)
+                active = runtime.active(target) if target else None
+                if active is not None:
+                    await active.supplement("正在终止当前分析")
             reply = await handle_command(service, session_key.value, command)
             if reply is not None:
                 if active is None or reply != "正在终止当前分析。":
@@ -123,16 +126,95 @@ async def handle_qoder_diagnosis(
 
     # Dev multi-task: every new task gets its own session so tasks run in parallel.
     # Quote-reply or an explicit supplement targets an existing task instead.
+    # Readonly: every answer also opens a fresh session; a quote reply / explicit
+    # supplement aimed at a running task interrupts and resubmits it merged,
+    # while followups carry prior context through the prompt only.
     task_key = (
         _resolve_dev_task_key(service, base_key, message_id, text, image_keys, reply_ctx)
         if is_dev
-        else base_key
+        else base_key.for_task(message_id)
     )
     active = runtime.active(task_key.value) if runtime is not None else None
 
     reuse = None
-    if active is not None and _is_explicit_supplement(text):
-        # In-flight task + explicit supplement: interrupt the old run and resubmit merged.
+    if not is_dev:
+        running = _find_readonly_running_target(
+            service, runtime, base_key, text, image_keys, reply_ctx
+        )
+        if running is not None:
+            running_key = running.context.session_key
+            logger.info(
+                "Readonly followup merges into running task %s", running_key
+            )
+            old_question = running.context.question
+            stage_text = (
+                running.context.stage_text
+                if (
+                    running.context.stage_text
+                    and running.context.stage_text not in ("正在分析", "正在排查")
+                )
+                else ""
+            )
+            running.mark_interrupted_for_supplement()
+            await running.supplement(texts["interrupt_notice"])
+
+            await service.cancel(running_key)
+            for _ in range(50):
+                if not service.status(running_key).running:
+                    break
+                await asyncio.sleep(0.1)
+
+            effective_prompt = _build_in_flight_supplement_prompt(
+                old_question=old_question,
+                stage_text=stage_text,
+                new_input=text,
+            )
+            reuse = running.context
+            running.reset_for_continuation(effective_prompt)
+            progress_text = texts["interrupt_progress"]
+        else:
+            reply_context = reply_ctx
+            if (
+                reply_context is None
+                and runtime is not None
+                and not images
+                and _is_followup_intent(text)
+            ):
+                candidate = runtime.latest_scope_context(base_key.value)
+                # Only carry context from a finished answer; a running task's
+                # context must not bleed into an unrelated fresh question.
+                if candidate is not None and runtime.active(candidate.session_key) is None:
+                    reply_context = candidate
+            if reply_context is not None:
+                logger.info(
+                    "Session %s continuing from reply_context %s",
+                    task_key.value,
+                    reply_context.diagnosis_id,
+                )
+                effective_prompt = _build_followup_prompt(
+                    previous_question=reply_context.question,
+                    previous_result=reply_context.result_text
+                    or reply_context.stage_text
+                    or "",
+                    new_input=text,
+                )
+                user_id = user_open_id or task_key.user_open_id
+                reuse = (
+                    reply_context if reply_context.owner_open_id == user_id else None
+                )
+                progress_text = texts["followup_progress"]
+            else:
+                effective_prompt = text or _IMAGE_ONLY_PROMPT
+                reuse = None
+                progress_text = build_progress_text(
+                    text,
+                    service.projects,
+                    observability_enabled=service.observability_enabled,
+                    mode=mode,
+                )
+    elif active is not None and _is_explicit_supplement(text):
+        # Dev in-flight task + explicit supplement: interrupt the old run and
+        # resubmit merged in the same session.
         logger.info("Task %s active, interrupting for supplement", task_key.value)
         old_question = active.context.question
         stage_text = (
@@ -158,7 +240,7 @@ async def handle_qoder_diagnosis(
         active.reset_for_continuation(effective_prompt)
         progress_text = texts["interrupt_progress"]
     elif active is not None:
-        # A brand-new, unrelated question arrived while a task is in flight.
+        # Dev: a brand-new, unrelated question arrived while a task is in flight.
         # Keep the running task untouched and queue this as its own diagnosis
         # (the service serialises same-session runs, so it starts afterwards).
         logger.info(
@@ -168,32 +250,9 @@ async def handle_qoder_diagnosis(
         effective_prompt = text or _IMAGE_ONLY_PROMPT
         reuse = None
         progress_text = texts["queued_progress"]
-    elif not is_dev and not images and service.status(task_key.value).running:
-        # Readonly fallback for plain chat / sessions without an active controller.
-        await respond(message, "已收到补充，将在当前分析中参考。")
-        try:
-            if await service.supplement(
-                AgentRequest(
-                    message_id=message_id,
-                    session_key=task_key,
-                    prompt=text or _IMAGE_ONLY_PROMPT,
-                    images=images,
-                ),
-                f"{_SUPPLEMENT_PREFIX}{text}",
-            ):
-                return
-        except DuplicateMessageError:
-            logger.info("Ignored duplicate Feishu message, request=%s", message_id[-8:])
-            return
-        effective_prompt = text or _IMAGE_ONLY_PROMPT
-        progress_text = "上一轮分析已结束，将结合补充内容继续分析，请稍候……"
     else:
-        # Completed task followup / quote reply, or a brand-new task.
+        # Dev: completed-task followup (quote reply) or a brand-new task.
         reply_context = reply_ctx
-        if not is_dev and reply_context is None and runtime is not None:
-            latest = runtime.latest_context(task_key.value)
-            if latest is not None and _is_followup_intent(text):
-                reply_context = latest
 
         if reply_context is not None:
             logger.info(
@@ -235,6 +294,7 @@ async def handle_qoder_diagnosis(
         service.projects,
         respond,
         reuse,
+        base_key,
     )
 
     async def accepted() -> None:
@@ -334,6 +394,31 @@ def _resolve_dev_task_key(
     return base_key.for_task(message_id)
 
 
+def _find_readonly_running_target(
+    service: QoderAgentService,
+    runtime: DiagnosisRuntime | None,
+    base_key: SessionKey,
+    text: str,
+    image_keys: list[str] | None,
+    reply_ctx: Any,
+) -> Any:
+    """Controller of the running readonly task this message should merge into.
+
+    A quote reply or an explicit「补充」targets a running task; messages aimed at
+    finished tasks return None so the caller falls through to the followup path.
+    """
+    if runtime is None:
+        return None
+    target: str | None = None
+    if reply_ctx is not None:
+        target = reply_ctx.session_key
+    elif not image_keys and _is_explicit_supplement(text):
+        target = service.latest_running_key(base_key.value)
+    if not target or not service.status(target).running:
+        return None
+    return runtime.active(target)
+
+
 async def _handle_dev_command(
     service: QoderAgentService,
     runtime: DiagnosisRuntime | None,
@@ -381,6 +466,7 @@ def _create_controller(
     projects: tuple[str, ...],
     respond: Callable[[Any, str], Awaitable[str | None]],
     reuse: Any,
+    base_key: SessionKey | None = None,
 ) -> DiagnosisController | None:
     if runtime is None:
         return None
@@ -396,6 +482,7 @@ def _create_controller(
         available_projects=projects,
         fallback=fallback,
         reuse=reuse,
+        scope=base_key.value if base_key is not None else None,
     )
 
 

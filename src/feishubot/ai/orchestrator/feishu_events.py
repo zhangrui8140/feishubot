@@ -337,6 +337,15 @@ def _dev_sender_allowed(user_open_id: str | None) -> bool:
     return bool(user_open_id) and user_open_id in allowed
 
 
+def _card_sender_allowed(user_open_id: str | None) -> bool:
+    allowed = {
+        item.strip()
+        for item in settings.feishu_card_source_open_ids.split(",")
+        if item.strip()
+    }
+    return not allowed or (bool(user_open_id) and user_open_id in allowed)
+
+
 async def _handle_qoder_text(
     message: Any,
     text: str,
@@ -379,9 +388,10 @@ async def process_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1
         user_open_id = event.sender.sender_id.open_id
 
     logger.info(
-        "Received Feishu message, request=%s, type=%s",
+        "Received Feishu message, request=%s, type=%s, sender=%s",
         str(message_id)[-8:],
         message.message_type,
+        user_open_id,
     )
 
     if not message_id or not chat_id:
@@ -418,6 +428,21 @@ async def process_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1
         return
 
     if is_qoder and message.message_type == "interactive":
+        if getattr(message, "chat_type", None) == "group":
+            # WARNING on purpose: the events processes run without a logging
+            # config, so INFO records are dropped; the sender open_id is needed
+            # to fill settings.feishu_card_source_open_ids.
+            logger.warning(
+                "Received Feishu group alert card, request=%s, sender=%s",
+                str(message_id)[-8:],
+                user_open_id,
+            )
+            if not _card_sender_allowed(user_open_id):
+                logger.warning(
+                    "Skipped group alert card from sender outside source whitelist, request=%s",
+                    str(message_id)[-8:],
+                )
+                return
         text = extract_card_text(message.content)
         if not text:
             logger.warning("Skipped empty Feishu card message, request=%s", str(message_id)[-8:])

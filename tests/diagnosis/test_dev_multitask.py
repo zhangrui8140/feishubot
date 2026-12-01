@@ -15,7 +15,7 @@ from feishubot.qoder_agent.service import SessionStatus
 
 
 class DevMockService:
-    def __init__(self, mode: str = "dev") -> None:
+    def __init__(self, mode: str = "dev", *, finish_immediately: bool = False) -> None:
         self.mode = mode
         self.projects = ("erp-purchase-dev",)
         self.observability_enabled = False
@@ -23,6 +23,7 @@ class DevMockService:
         self.cancelled: list[str] = []
         self._running: dict[str, int] = {}
         self._clock = 0
+        self.finish_immediately = finish_immediately
 
     def status(self, session_key: str) -> SessionStatus:
         return SessionStatus(running=session_key in self._running, queued=0)
@@ -56,6 +57,8 @@ class DevMockService:
         self._running[request.session_key.value] = self._clock
         if on_accepted:
             await on_accepted()
+        if self.finish_immediately:
+            self._running.pop(request.session_key.value, None)
         return AgentResult(
             text="完成",
             session_id="sdk-session",
@@ -68,8 +71,8 @@ class DevMockService:
 class DevBlockingService(DevMockService):
     """Keeps each run in flight until cancel() or an explicit gate release."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, mode: str = "dev") -> None:
+        super().__init__(mode=mode)
         self.gates: dict[str, asyncio.Event] = {}
 
     async def cancel(self, session_key: str) -> bool:
@@ -340,14 +343,136 @@ def test_is_explicit_supplement_marker(text, expected):
 
 
 @pytest.mark.asyncio
-async def test_readonly_keeps_single_session():
+async def test_readonly_opens_fresh_session_per_question():
     service = DevMockService(mode="readonly")
     base = _base_key()
     responses: list[str] = []
     await _send(service, None, base, _msg("m1"), "问题一", responses)
     await _send(service, None, base, _msg("m2"), "问题二", responses)
     keys = [request.session_key.value for request in service.submitted]
-    assert keys == [base.value, base.value]
+    assert len(set(keys)) == 2
+    assert all(key.startswith(base.value) for key in keys)
+    assert all(key != base.value for key in keys)
+
+
+@pytest.mark.asyncio
+async def test_readonly_quote_reply_to_finished_task_opens_new_session(tmp_path):
+    runtime = _no_card_runtime(tmp_path)
+    service = DevMockService(mode="readonly", finish_immediately=True)
+    base = _base_key()
+    responses: list[str] = []
+    reply_ids: list[str] = []
+    await _send_reply_ids(service, runtime, base, _msg("m1"), "查一下门店订单报错", responses, reply_ids)
+    first_key = service.submitted[0].session_key.value
+    assert reply_ids
+    await _send_reply_ids(
+        service, runtime, base, _msg("m2", parent_id=reply_ids[-1]), "继续深挖原因", responses, reply_ids
+    )
+    second = service.submitted[1]
+    assert second.session_key.value != first_key
+    assert second.session_key.value.startswith(base.value)
+    assert "【前序排查背景与问题】" in second.prompt
+    assert "查一下门店订单报错" in second.prompt
+
+
+@pytest.mark.asyncio
+async def test_readonly_quote_reply_to_running_task_merges_in_fresh_session(tmp_path):
+    runtime = _no_card_runtime(tmp_path)
+    service = DevBlockingService(mode="readonly")
+    base = _base_key()
+    responses: list[str] = []
+    reply_ids: list[str] = []
+    first = asyncio.create_task(
+        _send_reply_ids(service, runtime, base, _msg("m1"), "查一下报错", responses, reply_ids)
+    )
+    await _wait_for(lambda: len(service.submitted) >= 1)
+    first_key = service.submitted[0].session_key.value
+
+    second = asyncio.create_task(
+        _send_reply_ids(
+            service, runtime, base, _msg("m2", parent_id=reply_ids[-1]), "单号是123", responses, reply_ids
+        )
+    )
+    await _wait_for(lambda: len(service.submitted) >= 2)
+
+    assert service.cancelled == [first_key]
+    merged = service.submitted[1]
+    assert merged.session_key.value != first_key
+    assert merged.session_key.value.startswith(base.value)
+    assert "【原排查目标】" in merged.prompt
+    assert "123" in merged.prompt
+
+    service.gates[merged.session_key.value].set()
+    await asyncio.gather(first, second)
+
+
+@pytest.mark.asyncio
+async def test_readonly_explicit_supplement_merges_latest_running_task(tmp_path):
+    runtime = _no_card_runtime(tmp_path)
+    service = DevBlockingService(mode="readonly")
+    base = _base_key()
+    responses: list[str] = []
+    first = asyncio.create_task(
+        _send(service, runtime, base, _msg("m1"), "查一下报错", responses)
+    )
+    await _wait_for(lambda: len(service.submitted) >= 1)
+    first_key = service.submitted[0].session_key.value
+
+    second = asyncio.create_task(
+        _send(service, runtime, base, _msg("m2"), "补充：单号是123", responses)
+    )
+    await _wait_for(lambda: len(service.submitted) >= 2)
+
+    assert service.cancelled == [first_key]
+    merged = service.submitted[1]
+    assert merged.session_key.value != first_key
+    assert "【原排查目标】" in merged.prompt
+    assert "123" in merged.prompt
+
+    service.gates[merged.session_key.value].set()
+    await asyncio.gather(first, second)
+
+
+@pytest.mark.asyncio
+async def test_readonly_bare_followup_uses_scope_context(tmp_path):
+    runtime = _no_card_runtime(tmp_path)
+    service = DevMockService(mode="readonly", finish_immediately=True)
+    base = _base_key()
+    responses: list[str] = []
+    await _send(service, runtime, base, _msg("m1"), "查一下门店订单审核失败", responses)
+    first_key = service.submitted[0].session_key.value
+    await _send(service, runtime, base, _msg("m2"), "继续深挖原因", responses)
+    second = service.submitted[1]
+    assert second.session_key.value != first_key
+    assert "【前序排查背景与问题】" in second.prompt
+    assert "门店订单审核失败" in second.prompt
+
+
+@pytest.mark.asyncio
+async def test_readonly_cancel_stops_latest_task(tmp_path):
+    service = DevMockService(mode="readonly")
+    runtime = _no_card_runtime(tmp_path)
+    base = _base_key()
+    responses: list[str] = []
+    await _send(service, runtime, base, _msg("m1"), "问题一", responses)
+    await _send(service, runtime, base, _msg("m2"), "问题二", responses)
+    latest_key = service.submitted[1].session_key.value
+    await _send(service, runtime, base, _msg("m3"), "终止", responses)
+    assert service.cancelled == [latest_key]
+    assert len(service.submitted) == 2
+    assert responses[-1] == "正在终止当前分析。"
+
+
+@pytest.mark.asyncio
+async def test_readonly_status_counts_scope_tasks(tmp_path):
+    service = DevMockService(mode="readonly")
+    runtime = _no_card_runtime(tmp_path)
+    base = _base_key()
+    responses: list[str] = []
+    await _send(service, runtime, base, _msg("m1"), "问题一", responses)
+    await _send(service, runtime, base, _msg("m2"), "状态", responses)
+    assert "1 个分析正在进行" in responses[-1]
+    assert len(service.submitted) == 1
 
 
 def test_dev_status_text_empty():

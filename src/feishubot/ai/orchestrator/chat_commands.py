@@ -10,14 +10,14 @@ RESET_COMMANDS = {"/new", "/reset", "新会话", "新对话", "重置", "重置�
 HELP_TEXT = "\n".join(
     [
         "可用指令：",
-        "· 分析进行中发送「补充：…」：并入当前分析（如「补充：erp-mall-prod」）；发送新问题则排队、单独成卡回答",
-        "· 终止 / 停止 / 取消：停止当前分析",
-        "· 状态：查看当前是否有分析在进行",
-        "· 新会话 / 重置：清空上下文，下一个问题重新开始",
+        "· 直接发送问题：每个问题都开新会话独立回答",
+        "· 引用回复某条回答：带上该轮结论继续追问；分析进行中发送「补充：…」会中断并合并最近的分析重新回答",
+        "· 终止 / 停止 / 取消：停止最近一个分析",
+        "· 状态：查看当前正在进行的分析",
         "· 帮助：查看本说明",
     ]
 )
-COMMAND_HINT = "分析中发送「补充：…」可并入当前分析，新问题将排队单独回答；「终止」停止，「帮助」查看全部指令。"
+COMMAND_HINT = "每个问题独立新会话回答；引用回复某条回答可继续追问，「补充：…」会中断合并最近分析；「终止」停止最近分析。"
 DEV_HELP_TEXT = "\n".join(
     [
         "可用指令（开发任务模式 · 支持多任务并行）：",
@@ -112,12 +112,27 @@ async def handle_command(service: QoderAgentService, session_key: str, command: 
             return f"切换失败：{exc}"
         return f"模型已切换为 {new_model}，下一个任务生效。"
     if command in CANCEL_COMMANDS:
+        if getattr(service, "mode", "readonly") != "dev":
+            # Readonly tasks live in per-question sessions; target the latest one.
+            target = service.latest_running_key(session_key)
+            if target is not None:
+                session_key = target
         cancelled = await service.cancel(session_key)
         return "正在终止当前分析。" if cancelled else "当前会话没有正在运行的分析任务。"
     if command in HELP_COMMANDS:
         mode = getattr(service, "mode", "readonly")
         return DEV_HELP_TEXT if mode == "dev" else HELP_TEXT
     if command in STATUS_COMMANDS:
+        if getattr(service, "mode", "readonly") != "dev":
+            running = [status for _key, status in service.task_statuses(session_key) if status.running]
+            if not running:
+                return "当前没有正在进行的分析。"
+            queued = sum(status.queued for status in running)
+            suffix = f"，另有 {queued} 个排队" if queued else ""
+            return (
+                f"当前有 {len(running)} 个分析正在进行{suffix}。"
+                "「终止」停止最近一个；新问题将开新会话独立回答。"
+            )
         status = service.status(session_key)
         if not status.running:
             return "当前没有正在进行的分析。"

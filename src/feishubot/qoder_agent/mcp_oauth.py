@@ -39,7 +39,10 @@ OBSERVABILITY_SERVER = "observability"
 CONNECTED = "connected"
 DISABLED = "disabled"
 
-FLOW_TIMEOUT_SECONDS = 600.0
+# The human chain is token-service -> Feishu SSO -> a "请重新授权" consent page
+# that needs a manual 授权 click; observed to take well over 10 minutes, so the
+# flow must outlive it or every browser round ends on a dead loopback port.
+FLOW_TIMEOUT_SECONDS = 1800.0
 POLL_INTERVAL_SECONDS = 3.0
 PROBE_CACHE_SECONDS = 20.0
 
