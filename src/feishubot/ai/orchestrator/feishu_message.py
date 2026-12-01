@@ -58,6 +58,40 @@ def _load_json_object(raw_content: Any) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def extract_card_text(raw_content: Any) -> str:
+    """Flatten readable text (header title + elements) from an interactive card payload."""
+    payload = _load_json_object(raw_content)
+    if not payload:
+        return ""
+    nodes: list[Any] = []
+    header = payload.get("header")
+    if isinstance(header, dict) and isinstance(header.get("title"), dict):
+        nodes.append(header["title"])
+    elements = payload.get("elements")
+    if isinstance(elements, list):
+        nodes.append(elements)
+    elif isinstance(payload.get("i18n_elements"), dict):
+        for locale_elements in payload["i18n_elements"].values():
+            if isinstance(locale_elements, list):
+                nodes.append(locale_elements)
+    lines: list[str] = []
+    _collect_card_strings(nodes, lines)
+    return "\n".join(lines)
+
+
+def _collect_card_strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, dict):
+        for key in ("content", "text"):
+            value = node.get(key)
+            if isinstance(value, str) and value.strip():
+                out.append(value.strip())
+        for value in node.values():
+            _collect_card_strings(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_card_strings(item, out)
+
+
 def extract_image_message(message_type: str, raw_content: Any) -> tuple[str, list[str]]:
     payload = _load_json_object(raw_content)
     if message_type == "image":

@@ -11,6 +11,7 @@ import lark_oapi as lark
 from feishubot.ai.orchestrator.agent_loop import AgentLoop
 from feishubot.ai.orchestrator.chat_commands import HELP_TEXT
 from feishubot.ai.orchestrator.feishu_message import (
+    extract_card_text,
     extract_image_message,
     extract_text,
     forward_payload,
@@ -414,6 +415,14 @@ async def process_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1
             logger.warning("Skipped empty Feishu message, request=%s", str(message_id)[-8:])
             return
         await _process_qoder_text(message, text, user_open_id, image_keys)
+        return
+
+    if is_qoder and message.message_type == "interactive":
+        text = extract_card_text(message.content)
+        if not text:
+            logger.warning("Skipped empty Feishu card message, request=%s", str(message_id)[-8:])
+            return
+        await _process_qoder_text(message, text, user_open_id)
         return
 
     if message.message_type == "image":

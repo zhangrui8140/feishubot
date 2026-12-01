@@ -625,6 +625,81 @@ async def test_post_message_combines_text_and_images(runtime, wrap_locale):
 
 
 @pytest.mark.asyncio
+async def test_interactive_card_message_triggers_diagnosis(runtime):
+    channel, service = runtime
+    payload = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "red",
+            "title": {"tag": "plain_text", "content": "【报警中】- erp 业务系统 🔥"},
+        },
+        "elements": [
+            {"tag": "markdown", "content": "🤖 **报警类型:** [日志告警]每分钟成功率低于99%告警"},
+            {"tag": "markdown", "content": "📌 **报警等级:** P1"},
+            {"tag": "markdown", "content": "🏷️ **服务名称:** erp-purchase"},
+        ],
+    }
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(message_type="interactive", content=json.dumps(payload, ensure_ascii=False))
+    )
+
+    request = service.requests[0]
+    assert request.prompt == "\n".join(
+        [
+            "【报警中】- erp 业务系统 🔥",
+            "🤖 **报警类型:** [日志告警]每分钟成功率低于99%告警",
+            "📌 **报警等级:** P1",
+            "🏷️ **服务名称:** erp-purchase",
+        ]
+    )
+    assert channel.messages[-1][1] == "分析结果"
+
+
+@pytest.mark.asyncio
+async def test_interactive_card_message_with_legacy_div_and_i18n_elements(runtime):
+    channel, service = runtime
+    payload = {
+        "config": {},
+        "i18n_elements": {
+            "zh_cn": [
+                {
+                    "tag": "div",
+                    "text": {"tag": "lark_md", "content": "**报警类型:** [日志告警]成功率低于99%"},
+                    "fields": [
+                        {"is_short": True, "text": {"tag": "lark_md", "content": "**报警等级:** P1"}},
+                    ],
+                }
+            ]
+        },
+    }
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(message_type="interactive", content=json.dumps(payload, ensure_ascii=False))
+    )
+
+    request = service.requests[0]
+    assert request.prompt == "\n".join(
+        [
+            "**报警类型:** [日志告警]成功率低于99%",
+            "**报警等级:** P1",
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_interactive_card_message_without_text_is_skipped(runtime):
+    channel, service = runtime
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(message_type="interactive", content='{"config": {}, "elements": [{"tag": "hr"}]}')
+    )
+
+    assert service.requests == []
+    assert channel.messages == []
+
+
+@pytest.mark.asyncio
 async def test_image_download_failure_replies_without_calling_qoder(runtime):
     channel, service = runtime
     channel.fail_download = True
