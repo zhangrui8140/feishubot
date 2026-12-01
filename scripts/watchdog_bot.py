@@ -38,6 +38,9 @@ PY = WD / ".venv" / "Scripts" / "python.exe"
 LOGS = WD / "logs"
 LOCK_FILE = LOGS / "watchdog.lock"
 WATCHDOG_LOG = LOGS / "watchdog.log"
+# The dev bot runs from its own worktree so its code version stays independent
+# from this (stable) checkout; override the location via FEISHUBOT_DEV_ROOT.
+DEV_ROOT = Path(os.environ.get("FEISHUBOT_DEV_ROOT", str(WD.parent / "feishubot-dev")))
 
 CHECK_INTERVAL = 30          # seconds between checks
 STARTUP_GRACE = 90           # after a spawn, wait this long before judging
@@ -215,7 +218,7 @@ def kill_process_tree(pid: int) -> None:
     log(f"killed zombie pid {pid}")
 
 
-def spawn(command: list[str], env: dict[str, str], log_name: str) -> bool:
+def spawn(command: list[str], env: dict[str, str], log_name: str, cwd: Path | None = None) -> bool:
     """Start a windowless detached child; returns True if Popen succeeded."""
     try:
         LOGS.mkdir(exist_ok=True)
@@ -226,7 +229,7 @@ def spawn(command: list[str], env: dict[str, str], log_name: str) -> bool:
     try:
         subprocess.Popen(
             command,
-            cwd=str(WD),
+            cwd=str(cwd or WD),
             stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=subprocess.STDOUT,
@@ -312,13 +315,25 @@ class GatewayService(Service):
 
 class EventsService(Service):
     """Readonly (WARNING) or dev (INFO) events process; matched by log level,
-    which is the only reliable command-line marker (see start-feishubot.cmd)."""
+    which is the only reliable command-line marker (see start-feishubot.cmd).
 
-    def __init__(self, name: str, display: str, level: str, env_file: str, log_name: str) -> None:
+    The dev service passes root=DEV_ROOT so it spawns from the dev worktree's
+    own venv and .env.dev; readonly stays on this checkout (WD)."""
+
+    def __init__(
+        self,
+        name: str,
+        display: str,
+        level: str,
+        env_file: str,
+        log_name: str,
+        root: Path | None = None,
+    ) -> None:
         super().__init__(name, display)
         self.level = level
         self.env_file = env_file
         self.log_name = log_name
+        self.root = root or WD
 
     def command_matches(self, command: str) -> bool:
         return _matches(command, "feishubot.cli", "events", self.level)
@@ -327,22 +342,37 @@ class EventsService(Service):
         return any(self.command_matches(command) for _pid, command, _created in processes)
 
     def restart(self, processes: list[tuple[int, str, float | None]]) -> bool:
-        env = {**os.environ, "FEISHUBOT_ENV_FILE": str(WD / self.env_file)}
+        env = {**os.environ, "FEISHUBOT_ENV_FILE": str(self.root / self.env_file)}
         ok = spawn(
-            [str(PY), "-m", "feishubot.cli", "events",
+            [str(self.root / ".venv" / "Scripts" / "python.exe"),
+             "-m", "feishubot.cli", "events",
              "--no-fallback-webhook", "--log-level", self.level],
             env,
             self.log_name,
+            cwd=self.root,
         )
         self.last_spawn = time.time()
         return ok
 
 
-SERVICES: list[Service] = [
-    GatewayService(),
-    EventsService("readonly", "只读助手", "WARNING", ".env", "readonly-watchdog.log"),
-    EventsService("dev", "开发助手", "INFO", ".env.dev", "dev-watchdog.log"),
-]
+def build_services() -> list[Service]:
+    services: list[Service] = [
+        GatewayService(),
+        EventsService("readonly", "只读助手", "WARNING", ".env", "readonly-watchdog.log"),
+    ]
+    dev_python = DEV_ROOT / ".venv" / "Scripts" / "python.exe"
+    if dev_python.exists():
+        services.append(
+            EventsService(
+                "dev", "开发助手", "INFO", ".env.dev", "dev-watchdog.log", root=DEV_ROOT
+            )
+        )
+    else:
+        log(f"dev service skipped: no venv python at {dev_python}")
+    return services
+
+
+SERVICES: list[Service] = []
 
 
 # --------------------------------------------------------------------------
@@ -529,6 +559,7 @@ def main() -> None:
         sys.exit(0)
 
     log(f"watchdog started (pid {os.getpid()}), interval {CHECK_INTERVAL}s")
+    SERVICES.extend(build_services())
     # This console is created via the pythonw trampoline: stderr is
     # byte-oriented (ANSI encoding) and the console codepage is a legacy OEM
     # page (cp437) with no CJK. Switch to UTF-8 on both sides so the panel's

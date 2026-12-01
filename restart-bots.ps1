@@ -1,11 +1,15 @@
 # Restart FeishuBot processes: gateway (web admin, :8000) + readonly events
-# (.env) + dev events (.env.dev). Must run OUTSIDE the sandbox so the bots can
+# (.env) from this (stable) checkout, plus dev events (.env.dev) from the
+# sibling dev worktree so the two bots run independent code versions.
+# Must run OUTSIDE the sandbox so the bots can
 # write C:\Users\zhang\.feishubot (handoff / diagnosis store).
-param([switch]$SkipDev)
+param([switch]$SkipDev, [string]$DevRoot)
 $ErrorActionPreference = 'Stop'
 $wd = Split-Path -Parent $MyInvocation.MyCommand.Path
 $py = Join-Path $wd '.venv\Scripts\python.exe'
 if (-not (Test-Path $py)) { throw "python not found: $py" }
+if (-not $DevRoot) { $DevRoot = Join-Path (Split-Path -Parent $wd) 'feishubot-dev' }
+$devPy = Join-Path $DevRoot '.venv\Scripts\python.exe'
 
 # Stop existing feishubot processes (events + gateway). The name filter keeps
 # this script's own powershell.exe out of the match.
@@ -20,8 +24,12 @@ Start-Sleep -Seconds 2
 
 # Archive old logs so redirects start clean.
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-foreach ($log in @('logs\readonly-out.log', 'logs\readonly-err.log', 'logs\dev-out.log', 'logs\dev-err.log', 'logs\gateway-out.log', 'logs\gateway-err.log')) {
+foreach ($log in @('logs\readonly-out.log', 'logs\readonly-err.log', 'logs\gateway-out.log', 'logs\gateway-err.log')) {
     $full = Join-Path $wd $log
+    if (Test-Path $full) { Move-Item $full "$full.$stamp" -Force }
+}
+foreach ($log in @('dev-out.log', 'dev-err.log')) {
+    $full = Join-Path $DevRoot "logs\$log"
     if (Test-Path $full) { Move-Item $full "$full.$stamp" -Force }
 }
 
@@ -42,14 +50,20 @@ Start-Process -FilePath $py `
     -RedirectStandardOutput (Join-Path $wd 'logs\readonly-out.log') `
     -RedirectStandardError (Join-Path $wd 'logs\readonly-err.log')
 
-# Dev bot (开发助手).
+# Dev bot (开发助手): spawns from the dev worktree (own venv, own .env.dev).
 if (-not $SkipDev) {
-    $env:FEISHUBOT_ENV_FILE = Join-Path $wd '.env.dev'
-    Start-Process -FilePath $py `
-        -ArgumentList '-m', 'feishubot.cli', 'events', '--no-fallback-webhook', '--log-level', 'INFO' `
-        -WorkingDirectory $wd -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $wd 'logs\dev-out.log') `
-        -RedirectStandardError (Join-Path $wd 'logs\dev-err.log')
+    if (Test-Path $devPy) {
+        $devLogs = Join-Path $DevRoot 'logs'
+        if (-not (Test-Path $devLogs)) { New-Item -ItemType Directory -Path $devLogs | Out-Null }
+        $env:FEISHUBOT_ENV_FILE = Join-Path $DevRoot '.env.dev'
+        Start-Process -FilePath $devPy `
+            -ArgumentList '-m', 'feishubot.cli', 'events', '--no-fallback-webhook', '--log-level', 'INFO' `
+            -WorkingDirectory $DevRoot -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $devLogs 'dev-out.log') `
+            -RedirectStandardError (Join-Path $devLogs 'dev-err.log')
+    } else {
+        Write-Host "Dev bot skipped: worktree venv not found at $devPy"
+    }
 }
 
 Write-Host 'Started. Waiting for long connections...'
