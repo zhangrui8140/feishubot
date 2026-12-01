@@ -118,12 +118,20 @@ def render_card(context: DiagnosisContext) -> dict[str, Any]:
     projects = "、".join(context.projects) if context.projects else "未明确识别"
     sections = [
         ("问题摘要", _truncate(context.question or "未提供", _QUESTION_BUDGET)),
-        ("环境", context.environment),
-        ("实际项目", projects),
-        ("诊断阶段", _PROGRESS_STYLE[context.status]),
-        ("状态与耗时", f"{status_text}；耗时：{_duration_text(context.duration_ms)}"),
-        ("活动账本", _activity_text(context.tool_names)),
     ]
+    if context.chat_type == "group" and context.owner_open_id:
+        # Group alert cards come from other bots; surfacing the sender open_id
+        # lets it be copied into settings.feishu_card_source_open_ids.
+        sections.append(("来源发送者", context.owner_open_id))
+    sections.extend(
+        [
+            ("环境", context.environment),
+            ("实际项目", projects),
+            ("诊断阶段", _PROGRESS_STYLE[context.status]),
+            ("状态与耗时", f"{status_text}；耗时：{_duration_text(context.duration_ms)}"),
+            ("活动账本", _activity_text(context.tool_names)),
+        ]
+    )
     if context.tool_names:
         sections.append(("证据说明", _EVIDENCE_NOTE))
     if context.status in {DiagnosisStatus.ACCEPTED, DiagnosisStatus.ANALYZING}:

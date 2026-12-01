@@ -153,7 +153,16 @@ def make_event(
     parent_id: str | None = None,
     root_id: str | None = None,
     user_open_id: str = "user-1",
+    mentioned: bool = False,
 ):
+    content = content if content is not None else f'{{"text": "{text}"}}'
+    mentions = None
+    if mentioned or (isinstance(content, str) and "@_user_" in content):
+        mentions = [
+            SimpleNamespace(
+                key="@_user_1", id="ou_mention_1", id_type="open_id", name="问答助手"
+            )
+        ]
     message = SimpleNamespace(
         message_id=message_id,
         chat_id="chat-1",
@@ -162,7 +171,8 @@ def make_event(
         root_id=root_id,
         parent_id=parent_id,
         message_type=message_type,
-        content=content if content is not None else f'{{"text": "{text}"}}',
+        content=content,
+        mentions=mentions,
     )
     sender = SimpleNamespace(sender_id=SimpleNamespace(open_id=user_open_id))
     return SimpleNamespace(event=SimpleNamespace(message=message, sender=sender))
@@ -284,7 +294,7 @@ async def test_diagnosis_uses_one_card_for_acceptance_and_result(card_runtime):
 async def test_group_diagnosis_replies_with_card_to_source(card_runtime):
     channel, _service, _diagnoses = card_runtime
 
-    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group"))
+    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group", mentioned=True))
 
     assert channel.interactive_replies[0][0] == "message-12345678"
     assert channel.interactive_messages == []
@@ -349,7 +359,7 @@ async def test_reply_to_completed_card_reuses_same_message(card_runtime):
 @pytest.mark.asyncio
 async def test_other_user_cannot_reuse_completed_card(card_runtime):
     channel, _service, _diagnoses = card_runtime
-    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group"))
+    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group", mentioned=True))
 
     await feishu_events.process_p2_im_message_receive_v1(
         make_event(
@@ -420,7 +430,7 @@ async def test_text_feedback_without_card_reply_starts_new_run(card_runtime, tmp
 @pytest.mark.asyncio
 async def test_text_feedback_by_other_user_falls_through(card_runtime, tmp_path):
     channel, service, _diagnoses = card_runtime
-    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group"))
+    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group", mentioned=True))
 
     await feishu_events.process_p2_im_message_receive_v1(
         make_event(
@@ -743,8 +753,9 @@ async def test_group_card_from_whitelisted_bot_triggers_diagnosis(runtime, monke
 
 
 @pytest.mark.asyncio
-async def test_group_card_with_empty_whitelist_analyzes_all_senders(runtime):
+async def test_group_card_with_empty_whitelist_analyzes_all_senders(runtime, monkeypatch):
     channel, service = runtime
+    monkeypatch.setattr(feishu_events.settings, "feishu_card_source_open_ids", "")
 
     await feishu_events.process_p2_im_message_receive_v1(
         make_event(
@@ -812,10 +823,56 @@ async def test_image_message_rejected_on_legacy_backend(runtime, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_group_message_replies_to_original_message(runtime):
+async def test_group_text_without_mention_or_reply_is_skipped(runtime):
     channel, service = runtime
 
     await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group"))
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(
+            message_type="image", chat_type="group", content='{"image_key": "img-1"}'
+        )
+    )
+
+    assert service.requests == []
+    assert channel.messages == []
+    assert channel.replies == []
+
+
+@pytest.mark.asyncio
+async def test_group_quote_reply_without_mention_triggers_diagnosis(runtime):
+    channel, service = runtime
+    event = make_event(text="补充 scm-prod", chat_type="group")
+    event.event.message.parent_id = "bot-reply-1"
+
+    await feishu_events.process_p2_im_message_receive_v1(event)
+
+    assert len(service.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_group_card_ignores_mention_gate(runtime, monkeypatch):
+    channel, service = runtime
+    monkeypatch.setattr(feishu_events.settings, "feishu_card_source_open_ids", "")
+
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(
+            message_type="interactive",
+            chat_type="group",
+            content=json.dumps(
+                {"elements": [{"tag": "markdown", "content": "报警内容"}]},
+                ensure_ascii=False,
+            ),
+        )
+    )
+
+    assert len(service.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_group_message_replies_to_original_message(runtime):
+    channel, service = runtime
+
+    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group", mentioned=True))
 
     assert channel.messages == []
     assert channel.replies == [("message-12345678", _ACK), ("message-12345678", "分析结果")]
@@ -826,7 +883,7 @@ async def test_group_reply_failure_falls_back_to_chat_message(runtime):
     channel, service = runtime
     channel.fail_reply = True
 
-    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group"))
+    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group", mentioned=True))
 
     assert [message[1] for message in channel.messages] == [_ACK, "分析结果"]
 

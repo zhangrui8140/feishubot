@@ -346,6 +346,15 @@ def _card_sender_allowed(user_open_id: str | None) -> bool:
     return not allowed or (bool(user_open_id) and user_open_id in allowed)
 
 
+def _group_message_addressed_to_bot(message: Any) -> bool:
+    """Group text/post/image only run when @-mentioned or quote-replied."""
+    if getattr(message, "chat_type", None) != "group":
+        return True
+    if getattr(message, "parent_id", None):
+        return True
+    return bool(getattr(message, "mentions", None))
+
+
 async def _handle_qoder_text(
     message: Any,
     text: str,
@@ -399,6 +408,20 @@ async def process_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1
         return
 
     is_qoder = settings.feishu_agent_backend.strip().lower() == "qoder_sdk"
+
+    if (
+        is_qoder
+        and message.message_type in {"text", "post", "image"}
+        and not _group_message_addressed_to_bot(message)
+    ):
+        # WARNING on purpose: the events processes run without a logging
+        # config, so INFO records are dropped (see the alert card note above).
+        logger.warning(
+            "Skipped group message without @机器人 or quote reply, request=%s, sender=%s",
+            str(message_id)[-8:],
+            user_open_id,
+        )
+        return
 
     if message.message_type == "text":
         raw_text = extract_text(message.content)

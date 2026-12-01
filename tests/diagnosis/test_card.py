@@ -53,6 +53,15 @@ def test_empty_projects_and_running_stage(context):
 
     assert "未明确识别" in rendered
     assert context.stage_text in rendered
+    assert "来源发送者" not in rendered
+
+
+def test_group_card_shows_sender_open_id(context):
+    group = replace(context, chat_type="group", owner_open_id="ou_alert_bot_1")
+    rendered = json.dumps(render_card(group), ensure_ascii=False)
+
+    assert "来源发送者" in rendered
+    assert "ou_alert_bot_1" in rendered
 
 
 @pytest.mark.parametrize(

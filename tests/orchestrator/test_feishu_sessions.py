@@ -51,7 +51,9 @@ async def test_draining_process_forwards_new_sessions_to_active(runtime, handoff
     old.draining = True
     monkeypatch.setattr(feishu_events, "_handoff", old)
 
-    await feishu_events.process_p2_im_message_receive_v1(make_event(chat_type="group"))
+    await feishu_events.process_p2_im_message_receive_v1(
+        make_event(chat_type="group", mentioned=True)
+    )
 
     assert service.requests == []
     [payload] = new.take_inbox()
